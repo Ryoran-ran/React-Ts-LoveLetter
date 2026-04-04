@@ -115,8 +115,6 @@ function App() {
             </p>
           </div>
 
-          <LetterPreview letterBody={letterBody} recipient={recipient} previewRef={previewRef} />
-
           <div className="action-row">
             <button className="secondary-button" onClick={handleCopy} type="button">
               コピーする
@@ -130,6 +128,8 @@ function App() {
               {isExporting ? '画像化しています…' : 'ラブレター風の画像を生成する'}
             </button>
           </div>
+
+          <LetterPreview letterBody={letterBody} recipient={recipient} previewRef={previewRef} />
         </section>
       </div>
     </main>

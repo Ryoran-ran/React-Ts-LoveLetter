@@ -391,14 +391,14 @@ function chooseNominalEnding(stage: VariationStage): string {
 
 function chooseConfessionEnding(stage: VariationStage): string {
   if (stage === 'normal') {
-    return pickRandom(['です。', 'んです。'])
+    return pickRandom(['です。', 'なんです。'])
   }
 
   if (stage === 'uncanny') {
-    return pickRandom(['んです。', '気がします。'])
+    return pickRandom(['なんです。', 'のです。'])
   }
 
-  return pickRandom(['んです。', '気がします。'])
+  return pickRandom(['なんです。', 'のです。'])
 }
 
 function chooseVerbEnding(stage: VariationStage): string {
@@ -810,6 +810,27 @@ function commitSentenceTokens(sentence: string, templateId: SentenceTemplateId, 
   }
 }
 
+function commitFallbackSentence(sentence: string, history: GenerationHistory): void {
+  const normalized = ensureSentenceEnding(normalizeJapaneseText(sentence))
+  const fingerprint = normalizeSentenceFingerprint(normalized)
+  const tokens = tokenizeJapanese(normalized).filter((token) => !['、', '。', '！', '？'].includes(token))
+
+  history.exactSentences.add(normalized)
+  pushRecent(history.recentFingerprints, fingerprint)
+  pushRecent(history.recentSentenceTokens, tokens, RECENT_SENTENCE_LIMIT)
+
+  for (const token of tokens) {
+    if (token.length > 1) {
+      pushRecent(history.recentKeywords, token)
+    }
+    registerUsage(history, token)
+  }
+
+  for (const phrase of extractPhrases(tokens)) {
+    registerPhrase(history, phrase)
+  }
+}
+
 function commitSemanticSignature(signature: string, history: GenerationHistory): void {
   pushRecent(history.recentSemanticSignatures, signature, SEMANTIC_HISTORY_LIMIT)
 }
@@ -851,6 +872,39 @@ function buildSentenceContext(
   }
 }
 
+function buildEmergencySentence(
+  recipient: string,
+  style: StyleMode,
+  stage: VariationStage,
+  history: GenerationHistory,
+): string | null {
+  const object = chooseWord(style, 'objects', stage, history)
+  const feeling = chooseWord(style, 'feelings', stage, history)
+  const place = chooseWord(style, 'places', stage, history)
+  const emotion = chooseWord(style, 'emotions', stage, history)
+
+  const candidates = [
+    `${recipient}のことを思うたび、${place}の空気まで少し変わる気がします。`,
+    `${object}より静かなものがあるなら、それはたぶん${recipient}へ向いた気持ちです。`,
+    `${feeling}だけを胸に残したまま、私はまだ${recipient}を好きでいます。`,
+    `${recipient}を思い出すたび、うまく言えないまま${emotion}。`,
+    `${place}に残る気配を見るたび、言葉より先に本音が近づいてきます。`,
+  ]
+
+  for (const sentence of shuffleArray(candidates)) {
+    if (
+      !history.exactSentences.has(sentence) &&
+      !history.recentFingerprints.includes(normalizeSentenceFingerprint(sentence)) &&
+      !isSentenceTooSimilar(sentence, history) &&
+      hasFreshExpression(sentence, history)
+    ) {
+      return sentence
+    }
+  }
+
+  return null
+}
+
 function commitSentenceContext(
   templateId: SentenceTemplateId,
   sentence: string,
@@ -890,7 +944,7 @@ function buildSentence(
   history: GenerationHistory,
   progress: number,
   sentenceIndex: number,
-): string {
+): string | null {
   for (let attempt = 0; attempt < 12; attempt += 1) {
     const desiredRole = determineSentenceRole(progress, sentenceIndex)
     const template = pickTemplate(stage, history, desiredRole)
@@ -944,7 +998,7 @@ function buildSentence(
     return sentence
   }
 
-  return ensureSentenceEnding(`${recipient}が好きだという気持ちだけは、まだ静かに残っています`)
+  return buildEmergencySentence(recipient, style, stage, history)
 }
 
 function clampTextToLength(text: string, targetLength: number): string {
@@ -978,6 +1032,9 @@ function buildFallback(recipient: string, style: StyleMode, targetLength: number
   while (combined.length < minLength && guard < paragraphBudget) {
     const paragraph = buildFallbackParagraph(recipient, style, history)
     combined += paragraph.join('')
+    for (const sentence of paragraph) {
+      commitFallbackSentence(sentence, history)
+    }
     commitParagraph(paragraph, history)
     guard += 1
   }
@@ -1033,16 +1090,42 @@ function buildFallbackParagraph(recipient: string, style: StyleMode, history: Ge
   }
 
   const viewpoints = style === 'pure' ? pureViewpoints : defaultViewpoints
-  const orderedKeys = shuffleArray(Object.keys(viewpoints)).slice(0, 3)
+  const keys = Object.keys(viewpoints)
 
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const sentences = orderedKeys.map((key) => pickRandom(viewpoints[key as keyof typeof viewpoints]))
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const orderedKeys = shuffleArray(keys).slice(0, 3)
+    const sentences = orderedKeys.map((key) => {
+      const candidates = shuffleArray(viewpoints[key as keyof typeof viewpoints])
+      const fresh = candidates.find((sentence) => {
+        if (history.exactSentences.has(sentence)) {
+          return false
+        }
+
+        if (history.recentFingerprints.includes(normalizeSentenceFingerprint(sentence))) {
+          return false
+        }
+
+        if (isSentenceTooSimilar(sentence, history)) {
+          return false
+        }
+
+        return hasFreshExpression(sentence, history)
+      })
+
+      return fresh ?? candidates.find((sentence) => !history.exactSentences.has(sentence)) ?? candidates[0]
+    })
+
     if (!isParagraphTooSimilar(sentences, history)) {
       return sentences
     }
   }
 
-  return orderedKeys.map((key) => viewpoints[key as keyof typeof viewpoints][0])
+  return shuffleArray(keys)
+    .slice(0, 3)
+    .map((key) => {
+      const candidates = viewpoints[key as keyof typeof viewpoints]
+      return candidates.find((sentence) => !history.exactSentences.has(sentence)) ?? candidates[0]
+    })
 }
 
 export function generateLoveLetter({ recipient, samples, style, targetLength }: GenerateLetterArgs): string {
@@ -1071,6 +1154,10 @@ export function generateLoveLetter({ recipient, samples, style, targetLength }: 
         progress,
         sentenceCount,
       )
+
+      if (!sentence) {
+        break
+      }
 
       if (body.length + sentence.length > maxLength && body.length >= minLength) {
         break
