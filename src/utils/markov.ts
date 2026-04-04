@@ -14,6 +14,7 @@ const MAX_STEP_MULTIPLIER = 4
 const SENTENCE_ENDINGS = new Set(['。', '！', '？'])
 const SOFT_ENDINGS = new Set(['。', '！', '？', '…'])
 const RECIPIENT_INSERTIONS = ['あなた', 'きみ', '{RECIPIENT}']
+const TARGET_TOLERANCE = 0.1
 
 function buildCorpus(style: StyleMode, recipient: string): string[] {
   return SAMPLE_TEXTS[style].map((sample, index) => {
@@ -63,16 +64,33 @@ function chooseInitialState(starters: string[], recipient: string): string {
   return picked.slice(0, 2)
 }
 
-function shouldEncourageEnding(currentLength: number, targetLength: number, nextChar: string): boolean {
-  if (currentLength < targetLength) {
+function getLengthWindow(targetLength: number): { maxLength: number; minLength: number } {
+  const minLength = Math.max(24, Math.floor(targetLength * (1 - TARGET_TOLERANCE)))
+  const maxLength = Math.max(minLength + 1, Math.ceil(targetLength * (1 + TARGET_TOLERANCE)))
+
+  return { maxLength, minLength }
+}
+
+function shouldEncourageEnding(
+  currentLength: number,
+  minLength: number,
+  targetLength: number,
+  maxLength: number,
+  nextChar: string,
+): boolean {
+  if (currentLength < minLength) {
     return false
   }
 
-  if (currentLength > Math.floor(targetLength * 1.15) && SOFT_ENDINGS.has(nextChar)) {
+  if (currentLength >= targetLength && SOFT_ENDINGS.has(nextChar)) {
     return true
   }
 
-  return currentLength > Math.floor(targetLength * 1.35)
+  if (currentLength >= maxLength && SOFT_ENDINGS.has(nextChar)) {
+    return true
+  }
+
+  return currentLength > maxLength
 }
 
 function injectRecipient(text: string, recipient: string, targetLength: number): string {
@@ -103,6 +121,7 @@ function generateMarkovText(chain: ChainMap, starters: string[], recipient: stri
   let currentState = chooseInitialState(starters, recipient)
   let result = currentState
   let steps = 0
+  const { maxLength, minLength } = getLengthWindow(targetLength)
   const maxSteps = Math.max(targetLength * MAX_STEP_MULTIPLIER, targetLength + 120)
 
   while (steps < maxSteps) {
@@ -112,7 +131,7 @@ function generateMarkovText(chain: ChainMap, starters: string[], recipient: stri
     }
 
     let nextChar = pickRandom(nextCandidates)
-    if (result.length >= targetLength && Math.random() < 0.38) {
+    if (result.length >= targetLength && Math.random() < 0.55) {
       const endingCandidate = nextCandidates.find((candidate) => SOFT_ENDINGS.has(candidate))
       if (endingCandidate) {
         nextChar = endingCandidate
@@ -122,7 +141,7 @@ function generateMarkovText(chain: ChainMap, starters: string[], recipient: stri
     result += nextChar
     steps += 1
 
-    if (shouldEncourageEnding(result.length, targetLength, nextChar)) {
+    if (shouldEncourageEnding(result.length, minLength, targetLength, maxLength, nextChar)) {
       break
     }
 
@@ -138,7 +157,8 @@ function finalizeGeneratedText(text: string, targetLength: number): string {
     .replace(/([。！？])\1+/gu, '$1')
     .replace(/、{2,}/gu, '、')
 
-  const hardLimit = Math.max(Math.floor(targetLength * 1.18), targetLength + 18)
+  const { maxLength, minLength } = getLengthWindow(targetLength)
+  const hardLimit = maxLength
   if (normalized.length > hardLimit) {
     const cutPoint = normalized.slice(0, hardLimit).search(/[。！？](?!.*[。！？])/u)
     if (cutPoint > 0) {
@@ -148,7 +168,12 @@ function finalizeGeneratedText(text: string, targetLength: number): string {
     }
   }
 
-  return ensureSentenceEnding(normalized)
+  const ended = ensureSentenceEnding(normalized)
+  if (ended.length < minLength) {
+    return ended
+  }
+
+  return ended
 }
 
 function buildFallback(recipient: string, style: StyleMode, targetLength: number): string {
@@ -170,6 +195,7 @@ function buildFallback(recipient: string, style: StyleMode, targetLength: number
 export function generateLoveLetter({ recipient, style, targetLength }: GenerateLetterArgs): string {
   const samples = buildCorpus(style, recipient)
   const { chain, starters } = buildChain(samples)
+  const { maxLength, minLength } = getLengthWindow(targetLength)
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt += 1) {
     const generated = finalizeGeneratedText(
@@ -177,10 +203,14 @@ export function generateLoveLetter({ recipient, style, targetLength }: GenerateL
       targetLength,
     )
 
-    if (!isOverlyRepetitive(generated) && generated.length >= Math.min(28, targetLength * 0.35)) {
+    if (
+      !isOverlyRepetitive(generated) &&
+      generated.length >= minLength &&
+      generated.length <= maxLength
+    ) {
       return generated
     }
   }
 
-  return ensureSentenceEnding(buildFallback(recipient, style, targetLength))
+  return finalizeGeneratedText(buildFallback(recipient, style, targetLength), targetLength)
 }
