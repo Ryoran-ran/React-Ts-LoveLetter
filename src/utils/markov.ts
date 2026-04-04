@@ -7,6 +7,7 @@ import {
 } from './samples'
 
 type GenerateLetterArgs = {
+  samples?: string[]
   recipient: string
   style: StyleMode
   targetLength: number
@@ -15,13 +16,21 @@ type GenerateLetterArgs = {
 type ChainKey = string
 type Token = string
 type TokenChain = Map<ChainKey, Token[]>
+type SentenceRole = 'closing' | 'confession' | 'drift' | 'memory' | 'metaphor' | 'opening'
 type SentenceTemplateId =
+  | 'absence'
+  | 'closing-soft'
+  | 'contrast'
   | 'core-feeling'
   | 'object-shift'
+  | 'memory-scene'
   | 'reaction'
   | 'uncertain'
   | 'confession'
   | 'trace'
+  | 'voice-trace'
+  | 'writing-act'
+  | 'vow'
   | 'markov-clause'
   | 'name-call'
 
@@ -32,6 +41,7 @@ type GenerationHistory = {
   recentKeywords: string[]
   recentMotifs: string[]
   recentPatterns: string[]
+  recentSemanticSignatures: string[]
   recentParagraphs: string[][]
   recentParagraphFingerprints: string[]
   recentPhraseQueue: string[]
@@ -44,7 +54,6 @@ type GenerationHistory = {
 type SentenceContext = {
   call: string
   change: string
-  closer: string
   emotion: string
   feeling: string
   markovClause: string
@@ -59,6 +68,7 @@ type SentenceContext = {
 type SentenceTemplate = {
   build: (context: SentenceContext) => string
   id: SentenceTemplateId
+  role: SentenceRole
   stages: VariationStage[]
   weight: number
 }
@@ -73,12 +83,13 @@ const PARAGRAPH_HISTORY_LIMIT = 5
 const PHRASE_HISTORY_LIMIT = 160
 const RECENT_SENTENCE_LIMIT = 3
 const RECENT_HISTORY_LIMIT = 5
+const SEMANTIC_HISTORY_LIMIT = 8
 const TOKEN_KEY_SEPARATOR = '\u0001'
 const SENTENCE_SPLITTER = /(?<=[。！？])\s*/u
 const WORD_FREQUENCY_PENALTY = 0.12
 const PHRASE_PENALTY_2GRAM = 0.22
 const PHRASE_PENALTY_3GRAM = 0.34
-const SENTENCE_SIMILARITY_THRESHOLD = 0.66
+const SENTENCE_SIMILARITY_THRESHOLD = 0.58
 const SENTENCE_SIMILARITY_PENALTY = 0.28
 const ENDGAME_PENALTY_MULTIPLIER = 1.45
 const WORD_SEGMENTER =
@@ -89,62 +100,127 @@ const WORD_SEGMENTER =
 const SENTENCE_TEMPLATES: SentenceTemplate[] = [
   {
     id: 'core-feeling',
+    role: 'opening',
     stages: ['normal', 'uncanny', 'madness'],
     weight: 5,
-    build: ({ closer, name, object, place }) =>
-      `${name}を思う気持ちは、${place}に置いた${object}みたい${closer}`,
+    build: ({ name, object, place }) =>
+      `${name}を思う気持ちは、${place}に置いた${object}みたい`,
   },
   {
     id: 'object-shift',
+    role: 'metaphor',
     stages: ['normal', 'uncanny', 'madness'],
     weight: 4,
-    build: ({ change, closer, object, state }) =>
-      `${object}は${state}のに、見つめるほど${change}${closer}`,
+    build: ({ change, object, state }) =>
+      `${object}は${state}のに、見つめるほど${change}`,
   },
   {
     id: 'reaction',
+    role: 'memory',
     stages: ['normal', 'uncanny', 'madness'],
     weight: 4,
-    build: ({ closer, emotion, motif }) => `${motif}に触れるたび、私は${emotion}${closer}`,
+    build: ({ emotion, motif }) => `${motif}に触れるたび、私は${emotion}`,
   },
   {
     id: 'uncertain',
+    role: 'drift',
     stages: ['uncanny', 'madness'],
     weight: 3,
-    build: ({ closer, feeling, object }) =>
-      `${object}なのか${feeling}なのか、もうよくわかりません${closer}`,
+    build: ({ feeling, object }) =>
+      `${object}なのか${feeling}なのか、もうよくわかりません`,
   },
   {
     id: 'confession',
+    role: 'confession',
     stages: ['normal', 'uncanny', 'madness'],
     weight: 4,
-    build: ({ closer, name }) => `それでも${name}が好き${closer}`,
+    build: ({ name }) => `それでも${name}が好き`,
   },
   {
     id: 'trace',
+    role: 'drift',
     stages: ['normal', 'uncanny', 'madness'],
     weight: 4,
-    build: ({ change, closer, motif, place }) =>
-      `${motif}だけが、${place}でまだ${change}${closer}`,
+    build: ({ change, motif, place }) =>
+      `${motif}だけが、${place}でまだ${change}`,
   },
   {
     id: 'markov-clause',
+    role: 'memory',
     stages: ['normal', 'uncanny', 'madness'],
     weight: 3,
-    build: ({ closer, markovClause }) => `${markovClause}${closer}`,
+    build: ({ markovClause }) => `${markovClause}`,
   },
   {
     id: 'name-call',
+    role: 'opening',
     stages: ['normal', 'uncanny', 'madness'],
     weight: 3,
-    build: ({ call, closer, emotion, name, object }) =>
-      `${call}${name}へ。${object}を見るだけで、私は${emotion}${closer}`,
+    build: ({ call, emotion, name, object }) =>
+      `${call}${name}へ。${object}を見るだけで、私は${emotion}`,
+  },
+  {
+    id: 'memory-scene',
+    role: 'memory',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 4,
+    build: ({ emotion, name, place }) =>
+      `${place}を通るたび、${name}のことを思い出して${emotion}`,
+  },
+  {
+    id: 'writing-act',
+    role: 'confession',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 4,
+    build: ({ feeling, name }) =>
+      `${name}の名前を書くたび、${feeling}だけが静かに残る`,
+  },
+  {
+    id: 'voice-trace',
+    role: 'metaphor',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 3,
+    build: ({ call, motif, name }) =>
+      `${call}${name}の気配は、今も${motif}みたいに薄く残っている`,
+  },
+  {
+    id: 'contrast',
+    role: 'metaphor',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 3,
+    build: ({ object, state }) =>
+      `${object}は小さいのに、なぜか${state}`,
+  },
+  {
+    id: 'absence',
+    role: 'drift',
+    stages: ['uncanny', 'madness'],
+    weight: 3,
+    build: ({ change, name, place }) =>
+      `${name}のいないはずの${place}でさえ、気づけば${change}`,
+  },
+  {
+    id: 'vow',
+    role: 'closing',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 3,
+    build: ({ call, name }) =>
+      `${call}今日も私は、${name}が好きだと書いておきたい`,
+  },
+  {
+    id: 'closing-soft',
+    role: 'closing',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 4,
+    build: ({ feeling, name }) =>
+      `最後に残るのは、${name}へ向かった${feeling}だけ`,
   },
 ]
 
-function buildCorpus(style: StyleMode, recipient: string): string[] {
+function buildCorpus(style: StyleMode, recipient: string, customSamples?: string[]): string[] {
   const recipientVariants = [recipient, 'あなた', 'きみ']
-  return SAMPLE_TEXTS[style].map((sample, index) =>
+  const sourceSamples = customSamples && customSamples.length > 0 ? customSamples : SAMPLE_TEXTS[style]
+  return sourceSamples.map((sample, index) =>
     sample.replaceAll('{RECIPIENT}', recipientVariants[index % recipientVariants.length]),
   )
 }
@@ -299,29 +375,114 @@ function chooseWord(
   return weightedPick(values, history.recentKeywords, history.usageCounts)
 }
 
-function chooseCloser(style: StyleMode, stage: VariationStage, history: GenerationHistory): string {
-  const closers = collectStageWords(STYLE_WORD_BANKS[style].closers, stage)
-  const lastTwo = history.recentClosers.slice(-2)
-  const filteredClosers =
-    lastTwo.length === 2 && lastTwo[0] === lastTwo[1]
-      ? closers.filter((closer) => closer !== lastTwo[0])
-      : closers
-  return weightedPick(
-    filteredClosers.length > 0 ? filteredClosers : closers,
-    history.recentClosers,
-    history.usageCounts,
-  )
+function chooseNominalEnding(stage: VariationStage): string {
+  if (stage === 'normal') {
+    return pickRandom(['です。', 'でした。'])
+  }
+
+  if (stage === 'uncanny') {
+    return pickRandom(['です。', 'ようです。', '気がします。'])
+  }
+
+  return pickRandom(['です。', 'ようです。', '気がします。'])
 }
 
-function pickTemplate(stage: VariationStage, history: GenerationHistory): SentenceTemplate {
-  const candidates = SENTENCE_TEMPLATES.filter((template) => template.stages.includes(stage))
-  const weighted = candidates.flatMap((template) => {
+function chooseConfessionEnding(stage: VariationStage): string {
+  if (stage === 'normal') {
+    return pickRandom(['です。', 'んです。'])
+  }
+
+  if (stage === 'uncanny') {
+    return pickRandom(['んです。', '気がします。'])
+  }
+
+  return pickRandom(['んです。', '気がします。'])
+}
+
+function chooseVerbEnding(stage: VariationStage): string {
+  if (stage === 'normal') {
+    return pickRandom(['。', 'んです。'])
+  }
+
+  if (stage === 'uncanny') {
+    return pickRandom(['。', '気がします。', 'ようです。'])
+  }
+
+  return pickRandom(['。', '気がします。', 'のかもしれません。'])
+}
+
+function finalizeTemplateSentence(
+  templateId: SentenceTemplateId,
+  rawSentence: string,
+  stage: VariationStage,
+): string {
+  const trimmed = normalizeJapaneseText(rawSentence).replace(/[。！？]+$/u, '').trim()
+
+  if (!trimmed) {
+    return '好きです。'
+  }
+
+  if (templateId === 'core-feeling') {
+    return `${trimmed}${chooseNominalEnding(stage)}`
+  }
+
+  if (templateId === 'confession') {
+    return `${trimmed}${chooseConfessionEnding(stage)}`
+  }
+
+  if (templateId === 'writing-act' || templateId === 'vow') {
+    return `${trimmed}${chooseVerbEnding(stage)}`
+  }
+
+  if (templateId === 'closing-soft') {
+    return `${trimmed}${chooseNominalEnding(stage)}`
+  }
+
+  return ensureSentenceEnding(trimmed)
+}
+
+function determineSentenceRole(progress: number, sentenceIndex: number): SentenceRole {
+  if (sentenceIndex === 0) {
+    return 'opening'
+  }
+
+  if (progress < 0.18) {
+    return pickRandom(['opening', 'memory'])
+  }
+
+  if (progress < 0.42) {
+    return pickRandom(['memory', 'metaphor'])
+  }
+
+  if (progress < 0.68) {
+    return pickRandom(['metaphor', 'confession', 'drift'])
+  }
+
+  if (progress < 0.88) {
+    return pickRandom(['drift', 'confession', 'memory'])
+  }
+
+  return pickRandom(['closing', 'confession', 'drift'])
+}
+
+function pickTemplate(
+  stage: VariationStage,
+  history: GenerationHistory,
+  desiredRole: SentenceRole,
+): SentenceTemplate {
+  const candidates = SENTENCE_TEMPLATES.filter(
+    (template) => template.stages.includes(stage) && template.role === desiredRole,
+  )
+  const source = candidates.length > 0
+    ? candidates
+    : SENTENCE_TEMPLATES.filter((template) => template.stages.includes(stage))
+  const weighted = source.flatMap((template) => {
     const recentPenalty = history.recentTemplates.includes(template.id) ? 0.18 : 1
     const weight = Math.max(1, Math.round(template.weight * recentPenalty * 5))
     return Array.from({ length: weight }, () => template)
   })
 
-  return pickRandom(weighted.length > 0 ? weighted : candidates)
+  return pickRandom(weighted.length > 0 ? weighted : source)
 }
 
 function pickInitialState(starters: Token[][], recipient: string): Token[] {
@@ -398,6 +559,7 @@ function createHistory(): GenerationHistory {
     recentKeywords: [],
     recentMotifs: [],
     recentPatterns: [],
+    recentSemanticSignatures: [],
     recentParagraphs: [],
     recentParagraphFingerprints: [],
     recentPhraseQueue: [],
@@ -538,6 +700,37 @@ function derivePatternSignature(sentence: string, templateId: SentenceTemplateId
   return [templateId, closerMarker, ...markers].join('|')
 }
 
+function deriveSemanticSignature(templateId: SentenceTemplateId, context: SentenceContext): string {
+  const keywords = [
+    templateId,
+    context.motif,
+    context.object,
+    context.place,
+    context.feeling,
+    context.emotion,
+  ]
+
+  return keywords
+    .map((value) => value.replace(/[。、「」！？]/gu, '').trim())
+    .filter(Boolean)
+    .join('|')
+}
+
+function isSemanticSignatureTooSimilar(signature: string, history: GenerationHistory): boolean {
+  const parts = signature.split('|')
+  const partSet = new Set(parts)
+
+  return history.recentSemanticSignatures.some((previousSignature) => {
+    if (previousSignature === signature) {
+      return true
+    }
+
+    const previousSet = new Set(previousSignature.split('|'))
+    const overlap = [...partSet].filter((part) => previousSet.has(part)).length
+    return overlap >= 4
+  })
+}
+
 function getRepetitionPenaltyMultiplier(progress: number): number {
   return progress >= 0.7 ? ENDGAME_PENALTY_MULTIPLIER : 1
 }
@@ -601,6 +794,10 @@ function commitSentenceTokens(sentence: string, templateId: SentenceTemplateId, 
   }
 }
 
+function commitSemanticSignature(signature: string, history: GenerationHistory): void {
+  pushRecent(history.recentSemanticSignatures, signature, SEMANTIC_HISTORY_LIMIT)
+}
+
 function isSentenceTooSimilar(sentence: string, history: GenerationHistory): boolean {
   const tokens = tokenizeJapanese(sentence).filter((token) => !['、', '。', '！', '？'].includes(token))
   return history.recentSentenceTokens.some(
@@ -622,7 +819,6 @@ function buildSentenceContext(
   return {
     call: chooseWord(style, 'calls', stage, history),
     change: chooseWord(style, 'changes', stage, history),
-    closer: chooseCloser(style, stage, history),
     emotion: chooseWord(style, 'emotions', stage, history),
     feeling: chooseWord(style, 'feelings', stage, history),
     markovClause: generateMarkovClause(chain, starters, recipient, history, progress),
@@ -644,7 +840,6 @@ function commitSentenceContext(
   const keywords = [
     context.call,
     context.change,
-    context.closer,
     context.emotion,
     context.feeling,
     context.markovClause,
@@ -660,7 +855,6 @@ function commitSentenceContext(
     pushRecent(history.recentKeywords, keyword)
   }
 
-  pushRecent(history.recentClosers, context.closer)
   pushRecent(history.recentMotifs, context.motif)
   pushRecent(history.recentFingerprints, normalizeSentenceFingerprint(sentence))
   pushRecent(history.recentTemplates, templateId)
@@ -675,13 +869,16 @@ function buildSentence(
   starters: Token[][],
   history: GenerationHistory,
   progress: number,
+  sentenceIndex: number,
 ): string {
   for (let attempt = 0; attempt < 12; attempt += 1) {
-    const template = pickTemplate(stage, history)
+    const desiredRole = determineSentenceRole(progress, sentenceIndex)
+    const template = pickTemplate(stage, history, desiredRole)
     const context = buildSentenceContext(recipient, style, stage, chain, starters, history, progress)
     const rawSentence = normalizeJapaneseText(template.build(context))
-    const sentence = ensureSentenceEnding(rawSentence)
+    const sentence = finalizeTemplateSentence(template.id, rawSentence, stage)
     const fingerprint = normalizeSentenceFingerprint(sentence)
+    const semanticSignature = deriveSemanticSignature(template.id, context)
 
     if (history.exactSentences.has(sentence)) {
       continue
@@ -699,11 +896,11 @@ function buildSentence(
       continue
     }
 
-    if (history.recentClosers[history.recentClosers.length - 1] === context.closer) {
+    if (history.recentPatterns.includes(derivePatternSignature(sentence, template.id))) {
       continue
     }
 
-    if (history.recentPatterns.includes(derivePatternSignature(sentence, template.id))) {
+    if (isSemanticSignatureTooSimilar(semanticSignature, history)) {
       continue
     }
 
@@ -713,6 +910,7 @@ function buildSentence(
 
     commitSentenceContext(template.id, sentence, context, history)
     commitSentenceTokens(sentence, template.id, history)
+    commitSemanticSignature(semanticSignature, history)
     return sentence
   }
 
@@ -817,9 +1015,10 @@ function buildFallbackParagraph(recipient: string, style: StyleMode, history: Ge
   return orderedKeys.map((key) => viewpoints[key as keyof typeof viewpoints][0])
 }
 
-export function generateLoveLetter({ recipient, style, targetLength }: GenerateLetterArgs): string {
-  const samples = buildCorpus(style, recipient)
-  const seedSentences = splitIntoSeedSentences(samples)
+export function generateLoveLetter({ recipient, samples, style, targetLength }: GenerateLetterArgs): string {
+  const normalizedSamples = samples?.map((sample) => sample.trim()).filter((sample) => sample.length > 0)
+  const corpus = buildCorpus(style, recipient, normalizedSamples)
+  const seedSentences = splitIntoSeedSentences(corpus)
   const { chain, starters } = buildTokenChain(seedSentences)
   const { maxLength, minLength } = getLengthWindow(targetLength)
   const sentenceBudget = getSentenceBudget(targetLength)
@@ -832,7 +1031,16 @@ export function generateLoveLetter({ recipient, style, targetLength }: GenerateL
     while (body.length < minLength && sentenceCount < sentenceBudget) {
       const progress = body.length / Math.max(minLength, 1)
       const stage = getStage(style, progress)
-      const sentence = buildSentence(recipient, style, stage, chain, starters, history, progress)
+      const sentence = buildSentence(
+        recipient,
+        style,
+        stage,
+        chain,
+        starters,
+        history,
+        progress,
+        sentenceCount,
+      )
 
       if (body.length + sentence.length > maxLength && body.length >= minLength) {
         break
