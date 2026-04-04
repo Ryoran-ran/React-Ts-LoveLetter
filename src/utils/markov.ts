@@ -1,5 +1,10 @@
 import { ensureSentenceEnding } from './format'
-import { SAMPLE_TEXTS, type StyleMode } from './samples'
+import {
+  SAMPLE_TEXTS,
+  STYLE_WORD_BANKS,
+  type StyleMode,
+  type VariationStage,
+} from './samples'
 
 type GenerateLetterArgs = {
   recipient: string
@@ -7,46 +12,202 @@ type GenerateLetterArgs = {
   targetLength: number
 }
 
-type ChainMap = Map<string, string[]>
+type ChainKey = string
+type Token = string
+type TokenChain = Map<ChainKey, Token[]>
+type SentenceTemplateId =
+  | 'core-feeling'
+  | 'object-shift'
+  | 'reaction'
+  | 'uncertain'
+  | 'confession'
+  | 'trace'
+  | 'markov-clause'
+  | 'name-call'
 
-const MAX_RETRIES = 4
-const MAX_STEP_MULTIPLIER = 4
-const SENTENCE_ENDINGS = new Set(['。', '！', '？'])
-const SOFT_ENDINGS = new Set(['。', '！', '？', '…'])
-const RECIPIENT_INSERTIONS = ['あなた', 'きみ', '{RECIPIENT}']
-const TARGET_TOLERANCE = 0.1
-
-function buildCorpus(style: StyleMode, recipient: string): string[] {
-  return SAMPLE_TEXTS[style].map((sample, index) => {
-    const variant = RECIPIENT_INSERTIONS[index % RECIPIENT_INSERTIONS.length]
-    return sample.replaceAll('{RECIPIENT}', index % 2 === 0 ? recipient : variant)
-  })
+type GenerationHistory = {
+  exactSentences: Set<string>
+  recentClosers: string[]
+  recentFingerprints: string[]
+  recentKeywords: string[]
+  recentMotifs: string[]
+  recentPatterns: string[]
+  recentParagraphs: string[][]
+  recentParagraphFingerprints: string[]
+  recentPhraseQueue: string[]
+  recentSentenceTokens: Token[][]
+  recentTemplates: SentenceTemplateId[]
+  phraseCounts: Map<string, number>
+  usageCounts: Map<string, number>
 }
 
-function buildChain(samples: string[]): { chain: ChainMap; starters: string[] } {
-  const chain: ChainMap = new Map()
-  const starters: string[] = []
+type SentenceContext = {
+  call: string
+  change: string
+  closer: string
+  emotion: string
+  feeling: string
+  markovClause: string
+  motif: string
+  name: string
+  object: string
+  place: string
+  stage: VariationStage
+  state: string
+}
 
-  for (const sample of samples) {
-    const text = sample.trim()
-    if (text.length < 3) {
+type SentenceTemplate = {
+  build: (context: SentenceContext) => string
+  id: SentenceTemplateId
+  stages: VariationStage[]
+  weight: number
+}
+
+const TARGET_TOLERANCE = 0.1
+const MARKOV_STATE_SIZE = 2
+const MAX_RETRIES = 6
+const MARKOV_CLAUSE_RETRIES = 10
+const MARKOV_MIN_WEIGHT = 0.12
+const PATTERN_HISTORY_LIMIT = 3
+const PARAGRAPH_HISTORY_LIMIT = 5
+const PHRASE_HISTORY_LIMIT = 160
+const RECENT_SENTENCE_LIMIT = 3
+const RECENT_HISTORY_LIMIT = 5
+const TOKEN_KEY_SEPARATOR = '\u0001'
+const SENTENCE_SPLITTER = /(?<=[。！？])\s*/u
+const WORD_FREQUENCY_PENALTY = 0.12
+const PHRASE_PENALTY_2GRAM = 0.22
+const PHRASE_PENALTY_3GRAM = 0.34
+const SENTENCE_SIMILARITY_THRESHOLD = 0.66
+const SENTENCE_SIMILARITY_PENALTY = 0.28
+const ENDGAME_PENALTY_MULTIPLIER = 1.45
+const WORD_SEGMENTER =
+  typeof Intl !== 'undefined' && 'Segmenter' in Intl
+    ? new Intl.Segmenter('ja', { granularity: 'word' })
+    : null
+
+const SENTENCE_TEMPLATES: SentenceTemplate[] = [
+  {
+    id: 'core-feeling',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 5,
+    build: ({ closer, name, object, place }) =>
+      `${name}を思う気持ちは、${place}に置いた${object}みたい${closer}`,
+  },
+  {
+    id: 'object-shift',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 4,
+    build: ({ change, closer, object, state }) =>
+      `${object}は${state}のに、見つめるほど${change}${closer}`,
+  },
+  {
+    id: 'reaction',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 4,
+    build: ({ closer, emotion, motif }) => `${motif}に触れるたび、私は${emotion}${closer}`,
+  },
+  {
+    id: 'uncertain',
+    stages: ['uncanny', 'madness'],
+    weight: 3,
+    build: ({ closer, feeling, object }) =>
+      `${object}なのか${feeling}なのか、もうよくわかりません${closer}`,
+  },
+  {
+    id: 'confession',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 4,
+    build: ({ closer, name }) => `それでも${name}が好き${closer}`,
+  },
+  {
+    id: 'trace',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 4,
+    build: ({ change, closer, motif, place }) =>
+      `${motif}だけが、${place}でまだ${change}${closer}`,
+  },
+  {
+    id: 'markov-clause',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 3,
+    build: ({ closer, markovClause }) => `${markovClause}${closer}`,
+  },
+  {
+    id: 'name-call',
+    stages: ['normal', 'uncanny', 'madness'],
+    weight: 3,
+    build: ({ call, closer, emotion, name, object }) =>
+      `${call}${name}へ。${object}を見るだけで、私は${emotion}${closer}`,
+  },
+]
+
+function buildCorpus(style: StyleMode, recipient: string): string[] {
+  const recipientVariants = [recipient, 'あなた', 'きみ']
+  return SAMPLE_TEXTS[style].map((sample, index) =>
+    sample.replaceAll('{RECIPIENT}', recipientVariants[index % recipientVariants.length]),
+  )
+}
+
+function tokenizeJapanese(text: string): Token[] {
+  const normalized = text.replace(/\s+/gu, ' ').trim()
+  if (!normalized) {
+    return []
+  }
+
+  if (WORD_SEGMENTER) {
+    return Array.from(WORD_SEGMENTER.segment(normalized))
+      .map((segment) => segment.segment.trim())
+      .filter(Boolean)
+  }
+
+  return normalized.match(/[一-龠々]+|[ぁ-んー]+|[ァ-ヶー]+|[A-Za-z0-9]+|[、。！？]/gu) ?? []
+}
+
+function normalizeJapaneseText(text: string): string {
+  return text
+    .replace(/\s+([、。！？])/gu, '$1')
+    .replace(/([（「『【])\s+/gu, '$1')
+    .replace(/\s+([）」』】])/gu, '$1')
+    .replace(/\s+/gu, ' ')
+    .replace(/([ぁ-んァ-ヶ一-龠々ー])\s+([ぁ-んァ-ヶ一-龠々ー])/gu, '$1$2')
+    .replace(/([ぁ-んァ-ヶ一-龠々ー])\s+([、。！？])/gu, '$1$2')
+    .replace(/([、。！？])\s+([ぁ-んァ-ヶ一-龠々ー])/gu, '$1$2')
+    .trim()
+}
+
+function splitIntoSeedSentences(samples: string[]): string[] {
+  return samples
+    .flatMap((sample) => sample.split(SENTENCE_SPLITTER))
+    .map((sentence) => normalizeJapaneseText(sentence))
+    .filter((sentence) => sentence.length >= 8)
+}
+
+function createChainKey(tokens: Token[]): ChainKey {
+  return tokens.join(TOKEN_KEY_SEPARATOR)
+}
+
+function buildTokenChain(sentences: string[]): { chain: TokenChain; starters: Token[][] } {
+  const chain: TokenChain = new Map()
+  const starters: Token[][] = []
+
+  for (const sentence of sentences) {
+    const tokens = tokenizeJapanese(sentence)
+    if (tokens.length <= MARKOV_STATE_SIZE) {
       continue
     }
 
-    for (let index = 0; index < text.length - 2; index += 1) {
-      const gram = text.slice(index, index + 2)
-      const nextChar = text[index + 2]
+    starters.push(tokens.slice(0, MARKOV_STATE_SIZE))
 
-      if (!chain.has(gram)) {
-        chain.set(gram, [])
-      }
-      chain.get(gram)?.push(nextChar)
-    }
+    for (let index = 0; index <= tokens.length - (MARKOV_STATE_SIZE + 1); index += 1) {
+      const state = tokens.slice(index, index + MARKOV_STATE_SIZE)
+      const nextToken = tokens[index + MARKOV_STATE_SIZE]
+      const key = createChainKey(state)
 
-    for (let index = 0; index < text.length - 2; index += 1) {
-      if (index === 0 || SENTENCE_ENDINGS.has(text[index - 1])) {
-        starters.push(text.slice(index, index + 2))
+      if (!chain.has(key)) {
+        chain.set(key, [])
       }
+      chain.get(key)?.push(nextToken)
     }
   }
 
@@ -57,199 +218,635 @@ function pickRandom<T>(items: T[]): T {
   return items[Math.floor(Math.random() * items.length)]
 }
 
-function chooseInitialState(starters: string[], recipient: string): string {
-  const recipientLead = [`${recipient}の`, `${recipient}へ`, '好きで', '会える']
-  const mixedStarters = [...recipientLead, ...starters.filter((starter) => starter.length >= 2)]
-  const picked = pickRandom(mixedStarters)
-  return picked.slice(0, 2)
-}
-
 function getLengthWindow(targetLength: number): { maxLength: number; minLength: number } {
   const minLength = Math.max(24, Math.floor(targetLength * (1 - TARGET_TOLERANCE)))
   const maxLength = Math.max(minLength + 1, Math.ceil(targetLength * (1 + TARGET_TOLERANCE)))
-
   return { maxLength, minLength }
 }
 
-function shouldEncourageEnding(
-  currentLength: number,
-  minLength: number,
-  targetLength: number,
-  maxLength: number,
-  nextChar: string,
-): boolean {
-  if (currentLength < minLength) {
+function getSentenceBudget(targetLength: number): number {
+  return Math.max(24, Math.ceil(targetLength / 38) + 12)
+}
+
+function getParagraphBudget(targetLength: number): number {
+  return Math.max(12, Math.ceil(targetLength / 120) + 6)
+}
+
+function pushRecent<T>(items: T[], value: T, limit = RECENT_HISTORY_LIMIT): void {
+  items.push(value)
+  if (items.length > limit) {
+    items.shift()
+  }
+}
+
+function registerUsage(history: GenerationHistory, value: string): void {
+  history.usageCounts.set(value, (history.usageCounts.get(value) ?? 0) + 1)
+}
+
+function getStage(style: StyleMode, progress: number): VariationStage {
+  if (style === 'madness') {
+    if (progress < 0.25) return 'normal'
+    if (progress < 0.65) return 'uncanny'
+    return 'madness'
+  }
+
+  if (style === 'comic') {
+    if (progress < 0.55) return 'normal'
+    if (progress < 0.9) return 'uncanny'
+    return Math.random() < 0.3 ? 'madness' : 'uncanny'
+  }
+
+  if (style === 'poem') {
+    if (progress < 0.45) return 'normal'
+    if (progress < 0.82) return 'uncanny'
+    return Math.random() < 0.2 ? 'madness' : 'uncanny'
+  }
+
+  return progress < 0.72 ? 'normal' : 'uncanny'
+}
+
+function collectStageWords(words: Record<VariationStage, string[]>, stage: VariationStage): string[] {
+  if (stage === 'normal') {
+    return [...words.normal]
+  }
+
+  if (stage === 'uncanny') {
+    return [...words.normal, ...words.uncanny]
+  }
+
+  return [...words.normal, ...words.uncanny, ...words.madness]
+}
+
+function weightedPick(values: string[], recentValues: string[], usage: Map<string, number>): string {
+  const weighted = values.flatMap((value) => {
+    const recentPenalty = recentValues.includes(value) ? 0.22 : 1
+    const usagePenalty = 1 / (1 + (usage.get(value) ?? 0) * 0.55)
+    const weight = Math.max(1, Math.round(recentPenalty * usagePenalty * 10))
+    return Array.from({ length: weight }, () => value)
+  })
+
+  return pickRandom(weighted.length > 0 ? weighted : values)
+}
+
+function chooseWord(
+  style: StyleMode,
+  category: keyof typeof STYLE_WORD_BANKS[StyleMode],
+  stage: VariationStage,
+  history: GenerationHistory,
+): string {
+  const bank = STYLE_WORD_BANKS[style][category]
+  const values = collectStageWords(bank, stage)
+  return weightedPick(values, history.recentKeywords, history.usageCounts)
+}
+
+function chooseCloser(style: StyleMode, stage: VariationStage, history: GenerationHistory): string {
+  const closers = collectStageWords(STYLE_WORD_BANKS[style].closers, stage)
+  const lastTwo = history.recentClosers.slice(-2)
+  const filteredClosers =
+    lastTwo.length === 2 && lastTwo[0] === lastTwo[1]
+      ? closers.filter((closer) => closer !== lastTwo[0])
+      : closers
+  return weightedPick(
+    filteredClosers.length > 0 ? filteredClosers : closers,
+    history.recentClosers,
+    history.usageCounts,
+  )
+}
+
+function pickTemplate(stage: VariationStage, history: GenerationHistory): SentenceTemplate {
+  const candidates = SENTENCE_TEMPLATES.filter((template) => template.stages.includes(stage))
+  const weighted = candidates.flatMap((template) => {
+    const recentPenalty = history.recentTemplates.includes(template.id) ? 0.18 : 1
+    const weight = Math.max(1, Math.round(template.weight * recentPenalty * 5))
+    return Array.from({ length: weight }, () => template)
+  })
+
+  return pickRandom(weighted.length > 0 ? weighted : candidates)
+}
+
+function pickInitialState(starters: Token[][], recipient: string): Token[] {
+  const recipientTokens = tokenizeJapanese(`${recipient}のこと`)
+  if (recipientTokens.length >= MARKOV_STATE_SIZE) {
+    starters = [recipientTokens.slice(0, MARKOV_STATE_SIZE), ...starters]
+  }
+
+  return pickRandom(starters)
+}
+
+function normalizeSentenceFingerprint(sentence: string): string {
+  return sentence.replace(/[、。！？]/gu, '').replace(/\s+/gu, '')
+}
+
+function generateMarkovClause(
+  chain: TokenChain,
+  starters: Token[][],
+  recipient: string,
+  history: GenerationHistory,
+  progress: number,
+): string {
+  if (starters.length === 0) {
+    return `${recipient}のことを思い出します`
+  }
+
+  for (let attempt = 0; attempt < MARKOV_CLAUSE_RETRIES; attempt += 1) {
+    let state = [...pickInitialState(starters, recipient)]
+    const tokens = [...state]
+    const steps = 4 + Math.floor(Math.random() * 5)
+    const relaxPenalties = attempt >= Math.floor(MARKOV_CLAUSE_RETRIES * 0.7)
+
+    for (let step = 0; step < steps; step += 1) {
+      const nextCandidates = chain.get(createChainKey(state))
+      if (!nextCandidates || nextCandidates.length === 0) {
+        if (starters.length > 0 && relaxPenalties) {
+          state = [...pickInitialState(starters, recipient)]
+          tokens.push(...state)
+          continue
+        }
+        break
+      }
+
+      const nextToken = weightedTokenPick(nextCandidates, state, tokens, history, progress, relaxPenalties)
+      if (!nextToken) {
+        break
+      }
+      if (['。', '！', '？'].includes(nextToken)) {
+        break
+      }
+
+      tokens.push(nextToken)
+      state = [...state.slice(1), nextToken]
+    }
+
+    const clause = normalizeJapaneseText(tokens.join(''))
+      .replace(/[。！？]+$/u, '')
+      .trim()
+    const fingerprint = normalizeSentenceFingerprint(clause)
+
+    if (clause.length >= 8 && !history.recentFingerprints.includes(fingerprint)) {
+      return clause
+    }
+  }
+
+  return `${recipient}のことを思うたび胸の奥がざわつきます`
+}
+
+function createHistory(): GenerationHistory {
+  return {
+    exactSentences: new Set(),
+    recentClosers: [],
+    recentFingerprints: [],
+    recentKeywords: [],
+    recentMotifs: [],
+    recentPatterns: [],
+    recentParagraphs: [],
+    recentParagraphFingerprints: [],
+    recentPhraseQueue: [],
+    recentSentenceTokens: [],
+    recentTemplates: [],
+    phraseCounts: new Map(),
+    usageCounts: new Map(),
+  }
+}
+
+function shuffleArray<T>(items: T[]): T[] {
+  const copied = [...items]
+
+  for (let index = copied.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1))
+    ;[copied[index], copied[swapIndex]] = [copied[swapIndex], copied[index]]
+  }
+
+  return copied
+}
+
+function normalizeForSimilarity(text: string): string[] {
+  return tokenizeJapanese(text.replace(/[。！？、]/gu, '')).filter((token) => token.length > 0)
+}
+
+function hasTwoSentenceRunOverlap(sentences: string[], previousParagraph: string[]): boolean {
+  if (sentences.length < 2 || previousParagraph.length < 2) {
     return false
   }
 
-  if (currentLength >= targetLength && SOFT_ENDINGS.has(nextChar)) {
-    return true
-  }
+  const currentPairs = new Set(
+    sentences.slice(0, -1).map((sentence, index) => `${sentence}__${sentences[index + 1]}`),
+  )
+  const previousPairs = previousParagraph
+    .slice(0, -1)
+    .map((sentence, index) => `${sentence}__${previousParagraph[index + 1]}`)
 
-  if (currentLength >= maxLength && SOFT_ENDINGS.has(nextChar)) {
-    return true
-  }
-
-  return currentLength > maxLength
+  return previousPairs.some((pair) => currentPairs.has(pair))
 }
 
-function injectRecipient(text: string, recipient: string, targetLength: number): string {
-  if (text.includes(recipient) || targetLength < 120) {
-    return text
-  }
-
-  const pivot = Math.max(8, Math.min(text.length - 1, Math.floor(targetLength * 0.35)))
-  return `${text.slice(0, pivot)}${recipient}、${text.slice(pivot)}`
-}
-
-function isOverlyRepetitive(text: string): boolean {
-  if (text.length < 24) {
+function isParagraphTooSimilar(sentences: string[], history: GenerationHistory): boolean {
+  const exactFingerprint = sentences.join('\n')
+  if (history.recentParagraphFingerprints.includes(exactFingerprint)) {
     return true
   }
 
-  const chunk = text.slice(-18)
-  const uniqueChars = new Set(chunk.split(''))
-  if (uniqueChars.size <= 4) {
-    return true
-  }
+  const currentJoined = sentences.join('')
+  const currentTokens = normalizeForSimilarity(currentJoined)
+  const currentTokenSet = new Set(currentTokens)
 
-  return /(.)\1{5,}/u.test(text) || /(..+)\1{3,}/u.test(text)
-}
-
-function generateMarkovText(chain: ChainMap, starters: string[], recipient: string, targetLength: number): string {
-  // 日本語は分かち書きされていないので、軽量に始めるため文字単位 2-gram で扱う。
-  let currentState = chooseInitialState(starters, recipient)
-  let result = currentState
-  let steps = 0
-  const { maxLength, minLength } = getLengthWindow(targetLength)
-  const maxSteps = Math.max(targetLength * MAX_STEP_MULTIPLIER, targetLength + 120)
-
-  while (steps < maxSteps) {
-    const nextCandidates = chain.get(currentState)
-    if (!nextCandidates || nextCandidates.length === 0) {
-      break
+  return history.recentParagraphs.some((previousParagraph) => {
+    if (hasTwoSentenceRunOverlap(sentences, previousParagraph)) {
+      return true
     }
 
-    let nextChar = pickRandom(nextCandidates)
-    if (result.length >= targetLength && Math.random() < 0.55) {
-      const endingCandidate = nextCandidates.find((candidate) => SOFT_ENDINGS.has(candidate))
-      if (endingCandidate) {
-        nextChar = endingCandidate
+    const previousTokens = normalizeForSimilarity(previousParagraph.join(''))
+    const previousTokenSet = new Set(previousTokens)
+    const intersectionSize = [...currentTokenSet].filter((token) => previousTokenSet.has(token)).length
+    const unionSize = new Set([...currentTokenSet, ...previousTokenSet]).size
+    const similarity = unionSize === 0 ? 0 : intersectionSize / unionSize
+
+    return similarity >= 0.72
+  })
+}
+
+function commitParagraph(sentences: string[], history: GenerationHistory): void {
+  pushRecent(history.recentParagraphFingerprints, sentences.join('\n'), PARAGRAPH_HISTORY_LIMIT)
+  history.recentParagraphs.push(sentences)
+  if (history.recentParagraphs.length > PARAGRAPH_HISTORY_LIMIT) {
+    history.recentParagraphs.shift()
+  }
+}
+
+function countRecentPhrase(history: GenerationHistory, phrase: string): number {
+  return history.phraseCounts.get(phrase) ?? 0
+}
+
+function registerPhrase(history: GenerationHistory, phrase: string): void {
+  history.recentPhraseQueue.push(phrase)
+  history.phraseCounts.set(phrase, countRecentPhrase(history, phrase) + 1)
+
+  if (history.recentPhraseQueue.length > PHRASE_HISTORY_LIMIT) {
+    const removed = history.recentPhraseQueue.shift()
+    if (!removed) {
+      return
+    }
+
+    const nextCount = countRecentPhrase(history, removed) - 1
+    if (nextCount <= 0) {
+      history.phraseCounts.delete(removed)
+    } else {
+      history.phraseCounts.set(removed, nextCount)
+    }
+  }
+}
+
+function extractPhrases(tokens: Token[]): string[] {
+  const phrases: string[] = []
+
+  for (let index = 0; index < tokens.length - 1; index += 1) {
+    phrases.push(tokens.slice(index, index + 2).join(' '))
+  }
+
+  for (let index = 0; index < tokens.length - 2; index += 1) {
+    phrases.push(tokens.slice(index, index + 3).join(' '))
+  }
+
+  return phrases
+}
+
+function calculateTokenOverlap(tokens: Token[], previousTokens: Token[]): number {
+  const currentSet = new Set(tokens)
+  const previousSet = new Set(previousTokens)
+  const intersectionSize = [...currentSet].filter((token) => previousSet.has(token)).length
+  const unionSize = new Set([...currentSet, ...previousSet]).size
+  return unionSize === 0 ? 0 : intersectionSize / unionSize
+}
+
+function derivePatternSignature(sentence: string, templateId: SentenceTemplateId): string {
+  const markers = [
+    sentence.includes('たび') ? 'tabi' : '',
+    sentence.includes('みたい') ? 'mitai' : '',
+    sentence.includes('だけが') ? 'dakega' : '',
+    sentence.includes('好き') ? 'suki' : '',
+    sentence.includes('よくわかりません') ? 'uncertain' : '',
+  ].filter(Boolean)
+
+  const closerMarker = sentence.endsWith('気がします。')
+    ? 'closer-kigasuru'
+    : sentence.endsWith('のかもしれません。')
+      ? 'closer-kamoshirenai'
+      : sentence.endsWith('です。')
+        ? 'closer-desu'
+        : sentence.endsWith('でした。')
+          ? 'closer-deshita'
+          : 'closer-other'
+
+  return [templateId, closerMarker, ...markers].join('|')
+}
+
+function getRepetitionPenaltyMultiplier(progress: number): number {
+  return progress >= 0.7 ? ENDGAME_PENALTY_MULTIPLIER : 1
+}
+
+function weightedTokenPick(
+  candidates: Token[],
+  state: Token[],
+  generatedTokens: Token[],
+  history: GenerationHistory,
+  progress: number,
+  relaxPenalties: boolean,
+): Token | null {
+  const repetitionMultiplier = getRepetitionPenaltyMultiplier(progress)
+  const weighted = candidates.flatMap((candidate) => {
+    let weight = 1
+    const usageCount = history.usageCounts.get(candidate) ?? 0
+    weight *= Math.max(MARKOV_MIN_WEIGHT, 1 / (1 + usageCount * WORD_FREQUENCY_PENALTY))
+
+    const twoGram = [...state.slice(-1), candidate].join(' ')
+    const threeGram = [...state, candidate].join(' ')
+    const twoGramPenalty = countRecentPhrase(history, twoGram) * PHRASE_PENALTY_2GRAM * repetitionMultiplier
+    const threeGramPenalty = countRecentPhrase(history, threeGram) * PHRASE_PENALTY_3GRAM * repetitionMultiplier
+    weight *= Math.max(MARKOV_MIN_WEIGHT, 1 - twoGramPenalty - threeGramPenalty)
+
+    if (!relaxPenalties && generatedTokens.length >= 3) {
+      const draftTokens = [...generatedTokens, candidate].filter((token) => !['、', '。', '！', '？'].includes(token))
+      const highestOverlap = history.recentSentenceTokens.reduce((maxOverlap, previousTokens) => {
+        return Math.max(maxOverlap, calculateTokenOverlap(draftTokens, previousTokens))
+      }, 0)
+      if (highestOverlap >= SENTENCE_SIMILARITY_THRESHOLD) {
+        weight *= Math.max(
+          MARKOV_MIN_WEIGHT,
+          1 -
+            (highestOverlap - SENTENCE_SIMILARITY_THRESHOLD + 0.1) *
+              SENTENCE_SIMILARITY_PENALTY *
+              repetitionMultiplier,
+        )
       }
     }
 
-    result += nextChar
-    steps += 1
+    const copies = Math.max(0, Math.round(weight * 12))
+    return Array.from({ length: copies }, () => candidate)
+  })
 
-    if (shouldEncourageEnding(result.length, minLength, targetLength, maxLength, nextChar)) {
-      break
-    }
-
-    currentState = `${currentState[1]}${nextChar}`
+  if (weighted.length === 0) {
+    return relaxPenalties
+      ? pickRandom(candidates)
+      : weightedTokenPick(candidates, state, generatedTokens, history, progress, true)
   }
 
-  return injectRecipient(result, recipient, targetLength)
+  return pickRandom(weighted)
 }
 
-function composeTextWithinLength(
-  chain: ChainMap,
-  starters: string[],
+function commitSentenceTokens(sentence: string, templateId: SentenceTemplateId, history: GenerationHistory): void {
+  const tokens = tokenizeJapanese(sentence).filter((token) => !['、', '。', '！', '？'].includes(token))
+  pushRecent(history.recentSentenceTokens, tokens, RECENT_SENTENCE_LIMIT)
+  pushRecent(history.recentPatterns, derivePatternSignature(sentence, templateId), PATTERN_HISTORY_LIMIT)
+
+  for (const phrase of extractPhrases(tokens)) {
+    registerPhrase(history, phrase)
+  }
+}
+
+function isSentenceTooSimilar(sentence: string, history: GenerationHistory): boolean {
+  const tokens = tokenizeJapanese(sentence).filter((token) => !['、', '。', '！', '？'].includes(token))
+  return history.recentSentenceTokens.some(
+    (previousTokens) => calculateTokenOverlap(tokens, previousTokens) >= SENTENCE_SIMILARITY_THRESHOLD,
+  )
+}
+
+function buildSentenceContext(
   recipient: string,
-  targetLength: number,
-): string {
-  const { maxLength, minLength } = getLengthWindow(targetLength)
-  let combined = ''
-  let segmentCount = 0
+  style: StyleMode,
+  stage: VariationStage,
+  chain: TokenChain,
+  starters: Token[][],
+  history: GenerationHistory,
+  progress: number,
+): SentenceContext {
+  const motif = chooseWord(style, 'motifs', stage, history)
 
-  while (combined.length < minLength && segmentCount < 6) {
-    const remaining = Math.max(minLength - combined.length, 32)
-    const segmentTarget = Math.min(
-      maxLength - combined.length,
-      Math.max(remaining, Math.floor(targetLength * 0.45)),
-    )
-    const nextSegment = generateMarkovText(chain, starters, recipient, segmentTarget)
-
-    if (!nextSegment) {
-      break
-    }
-
-    combined += nextSegment
-    segmentCount += 1
-
-    if (combined.length >= maxLength) {
-      break
-    }
+  return {
+    call: chooseWord(style, 'calls', stage, history),
+    change: chooseWord(style, 'changes', stage, history),
+    closer: chooseCloser(style, stage, history),
+    emotion: chooseWord(style, 'emotions', stage, history),
+    feeling: chooseWord(style, 'feelings', stage, history),
+    markovClause: generateMarkovClause(chain, starters, recipient, history, progress),
+    motif,
+    name: recipient,
+    object: chooseWord(style, 'objects', stage, history),
+    place: chooseWord(style, 'places', stage, history),
+    stage,
+    state: chooseWord(style, 'states', stage, history),
   }
-
-  return combined
 }
 
-function finalizeGeneratedText(text: string, targetLength: number): string {
-  let normalized = text
-    .replace(/\s+/gu, '')
+function commitSentenceContext(
+  templateId: SentenceTemplateId,
+  sentence: string,
+  context: SentenceContext,
+  history: GenerationHistory,
+): void {
+  const keywords = [
+    context.call,
+    context.change,
+    context.closer,
+    context.emotion,
+    context.feeling,
+    context.markovClause,
+    context.motif,
+    context.object,
+    context.place,
+    context.state,
+    templateId,
+  ]
+
+  for (const keyword of keywords) {
+    registerUsage(history, keyword)
+    pushRecent(history.recentKeywords, keyword)
+  }
+
+  pushRecent(history.recentClosers, context.closer)
+  pushRecent(history.recentMotifs, context.motif)
+  pushRecent(history.recentFingerprints, normalizeSentenceFingerprint(sentence))
+  pushRecent(history.recentTemplates, templateId)
+  history.exactSentences.add(sentence)
+}
+
+function buildSentence(
+  recipient: string,
+  style: StyleMode,
+  stage: VariationStage,
+  chain: TokenChain,
+  starters: Token[][],
+  history: GenerationHistory,
+  progress: number,
+): string {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const template = pickTemplate(stage, history)
+    const context = buildSentenceContext(recipient, style, stage, chain, starters, history, progress)
+    const rawSentence = normalizeJapaneseText(template.build(context))
+    const sentence = ensureSentenceEnding(rawSentence)
+    const fingerprint = normalizeSentenceFingerprint(sentence)
+
+    if (history.exactSentences.has(sentence)) {
+      continue
+    }
+
+    if (history.recentFingerprints.includes(fingerprint)) {
+      continue
+    }
+
+    if (history.recentTemplates[history.recentTemplates.length - 1] === template.id) {
+      continue
+    }
+
+    if (history.recentMotifs[history.recentMotifs.length - 1] === context.motif) {
+      continue
+    }
+
+    if (history.recentClosers[history.recentClosers.length - 1] === context.closer) {
+      continue
+    }
+
+    if (history.recentPatterns.includes(derivePatternSignature(sentence, template.id))) {
+      continue
+    }
+
+    if (isSentenceTooSimilar(sentence, history)) {
+      continue
+    }
+
+    commitSentenceContext(template.id, sentence, context, history)
+    commitSentenceTokens(sentence, template.id, history)
+    return sentence
+  }
+
+  return ensureSentenceEnding(`${recipient}が好きだという気持ちだけは、まだ静かに残っています`)
+}
+
+function clampTextToLength(text: string, targetLength: number): string {
+  let normalized = normalizeJapaneseText(text)
     .replace(/([。！？])\1+/gu, '$1')
     .replace(/、{2,}/gu, '、')
 
-  const { maxLength, minLength } = getLengthWindow(targetLength)
-  const hardLimit = maxLength
-  if (normalized.length > hardLimit) {
-    const cutPoint = normalized.slice(0, hardLimit).search(/[。！？](?!.*[。！？])/u)
-    if (cutPoint > 0) {
-      normalized = normalized.slice(0, cutPoint + 1)
-    } else {
-      normalized = normalized.slice(0, hardLimit)
-    }
+  const { maxLength } = getLengthWindow(targetLength)
+  if (normalized.length <= maxLength) {
+    return ensureSentenceEnding(normalized)
   }
 
-  const ended = ensureSentenceEnding(normalized)
-  if (ended.length < minLength) {
-    return ended
-  }
+  const truncated = normalized.slice(0, maxLength)
+  const sentenceBoundary = Math.max(
+    truncated.lastIndexOf('。'),
+    truncated.lastIndexOf('！'),
+    truncated.lastIndexOf('？'),
+  )
 
-  return ended
+  normalized = sentenceBoundary >= Math.floor(maxLength * 0.7) ? truncated.slice(0, sentenceBoundary + 1) : truncated
+  return ensureSentenceEnding(normalized)
 }
 
 function buildFallback(recipient: string, style: StyleMode, targetLength: number): string {
-  const templates: Record<StyleMode, string> = {
-    pure: `${recipient}のことを思うたび、今日の空気が少しやさしくなります。うまく言えないけれど、会えた日の記憶を大切に抱えながら、これからも静かに好きでいたいです。`,
-    poem: `${recipient}を思う気持ちは、夜の窓辺に置いた小さな星みたいです。触れれば消えそうなのに、見つめるほどに明るくなって、心の奥をやわらかく照らします。`,
-    madness: `${recipient}の不在まで愛しく感じるほど、私の心はあなた寄りに傾いています。静かな時間ほど想いは濃くなって、それでも最後にはやさしく名前を呼びたくなります。`,
-    comic: `${recipient}が好きです。たとえるなら、冷蔵庫の奥に残っていたプリンを見つけた時くらいうれしいです。変なたとえでも本気なのは伝わってほしいです。`,
+  const { minLength } = getLengthWindow(targetLength)
+  const history = createHistory()
+  let combined = ''
+  let guard = 0
+  const paragraphBudget = getParagraphBudget(targetLength)
+
+  while (combined.length < minLength && guard < paragraphBudget) {
+    const paragraph = buildFallbackParagraph(recipient, style, history)
+    combined += paragraph.join('')
+    commitParagraph(paragraph, history)
+    guard += 1
   }
 
-  const base = templates[style]
-  const { maxLength, minLength } = getLengthWindow(targetLength)
-  if (base.length >= minLength) {
-    return base.slice(0, maxLength)
+  return clampTextToLength(combined, targetLength)
+}
+
+function buildFallbackParagraph(recipient: string, style: StyleMode, history: GenerationHistory): string[] {
+  const pureViewpoints = {
+    confession: [
+      `今日も私は、静かな声で${recipient}が好きだと書いておきます。`,
+      `書いてしまえば少し楽になるのに、書くたびにまた${recipient}が好きになります。`,
+      `${recipient}に向けて好きと書くたび、心の奥が少しだけ整います。`,
+    ],
+    feeling: [
+      `照れくさい言葉より先に、本当の気持ちだけが残ります。`,
+      `本当の気持ちは、うまく言えないほど静かです。`,
+      `言葉はまだ照れくさいのに、気持ちだけはまっすぐこちらを向いています。`,
+    ],
+    light: [
+      `${recipient}を思うたび、心の奥にやさしい灯りがともります。`,
+      `やさしい灯りは小さいのに、なぜか今夜も消えません。`,
+      `心の奥でついた灯りだけが、帰り道の空気より長く残ります。`,
+    ],
+    voice: [
+      `静かな声にしたほうが、この気持ちはきちんと届く気がします。`,
+      `大きな言葉にできないぶん、静かな声だけが少しずつ本当になります。`,
+      `声をひそめるほど、好きだという気持ちの輪郭だけがはっきりします。`,
+    ],
   }
 
-  let expanded = base
-  while (expanded.length < minLength) {
-    expanded += base
+  const defaultViewpoints: Record<string, string[]> = {
+    confession: [
+      `${recipient}へ向かう言葉だけが、今夜も静かに残っています。`,
+      `${recipient}の名前を書くたび、気持ちのかたちは少しずつ変わります。`,
+      `それでも最後には、やっぱり${recipient}が好きだと言いたくなります。`,
+    ],
+    feeling: [
+      `気持ちは同じなのに、言い方だけが毎回少しずつ揺れます。`,
+      `本当の想いほど、まっすぐには並んでくれません。`,
+      `うまく言えないままでも、感情だけは確かにここにあります。`,
+    ],
+    light: [
+      `${recipient}を思うと、見えない灯りみたいなものが胸のどこかに残ります。`,
+      `小さな比喩のほうが、かえって本音を隠しきれません。`,
+      `消えそうなものほど、なぜか長くこちらを見ています。`,
+    ],
+    voice: [
+      `静かな言い方ほど、この気持ちには似合っている気がします。`,
+      `強い声よりも、ためらう声のほうが本当のことを言えます。`,
+      `言葉の端がやわらかいまま、気持ちだけが少し重くなっていきます。`,
+    ],
   }
 
-  return expanded.slice(0, maxLength)
+  const viewpoints = style === 'pure' ? pureViewpoints : defaultViewpoints
+  const orderedKeys = shuffleArray(Object.keys(viewpoints)).slice(0, 3)
+
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const sentences = orderedKeys.map((key) => pickRandom(viewpoints[key as keyof typeof viewpoints]))
+    if (!isParagraphTooSimilar(sentences, history)) {
+      return sentences
+    }
+  }
+
+  return orderedKeys.map((key) => viewpoints[key as keyof typeof viewpoints][0])
 }
 
 export function generateLoveLetter({ recipient, style, targetLength }: GenerateLetterArgs): string {
   const samples = buildCorpus(style, recipient)
-  const { chain, starters } = buildChain(samples)
+  const seedSentences = splitIntoSeedSentences(samples)
+  const { chain, starters } = buildTokenChain(seedSentences)
   const { maxLength, minLength } = getLengthWindow(targetLength)
+  const sentenceBudget = getSentenceBudget(targetLength)
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt += 1) {
-    const generated = finalizeGeneratedText(
-      composeTextWithinLength(chain, starters, recipient, targetLength),
-      targetLength,
-    )
+    const history = createHistory()
+    let body = ''
+    let sentenceCount = 0
 
-    if (
-      !isOverlyRepetitive(generated) &&
-      generated.length >= minLength &&
-      generated.length <= maxLength
-    ) {
-      return generated
+    while (body.length < minLength && sentenceCount < sentenceBudget) {
+      const progress = body.length / Math.max(minLength, 1)
+      const stage = getStage(style, progress)
+      const sentence = buildSentence(recipient, style, stage, chain, starters, history, progress)
+
+      if (body.length + sentence.length > maxLength && body.length >= minLength) {
+        break
+      }
+
+      body += sentence
+      sentenceCount += 1
+    }
+
+    const finalized = clampTextToLength(body, targetLength)
+    if (finalized.length >= minLength && finalized.length <= maxLength) {
+      return finalized
     }
   }
 
-  return finalizeGeneratedText(buildFallback(recipient, style, targetLength), targetLength)
+  return buildFallback(recipient, style, targetLength)
 }
