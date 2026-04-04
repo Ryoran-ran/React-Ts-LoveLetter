@@ -42,6 +42,7 @@ type GenerationHistory = {
   recentMotifs: string[]
   recentPatterns: string[]
   recentSemanticSignatures: string[]
+  recentSubjectPredicates: string[]
   recentParagraphs: string[][]
   recentParagraphFingerprints: string[]
   recentPhraseQueue: string[]
@@ -81,9 +82,10 @@ const MARKOV_MIN_WEIGHT = 0.12
 const PATTERN_HISTORY_LIMIT = 3
 const PARAGRAPH_HISTORY_LIMIT = 5
 const PHRASE_HISTORY_LIMIT = 160
-const RECENT_SENTENCE_LIMIT = 3
+const RECENT_SENTENCE_LIMIT = 5
 const RECENT_HISTORY_LIMIT = 5
 const SEMANTIC_HISTORY_LIMIT = 8
+const SUBJECT_PREDICATE_HISTORY_LIMIT = 8
 const TOKEN_KEY_SEPARATOR = '\u0001'
 const SENTENCE_SPLITTER = /(?<=[。！？])\s*/u
 const WORD_FREQUENCY_PENALTY = 0.12
@@ -560,6 +562,7 @@ function createHistory(): GenerationHistory {
     recentMotifs: [],
     recentPatterns: [],
     recentSemanticSignatures: [],
+    recentSubjectPredicates: [],
     recentParagraphs: [],
     recentParagraphFingerprints: [],
     recentPhraseQueue: [],
@@ -727,8 +730,21 @@ function isSemanticSignatureTooSimilar(signature: string, history: GenerationHis
 
     const previousSet = new Set(previousSignature.split('|'))
     const overlap = [...partSet].filter((part) => previousSet.has(part)).length
-    return overlap >= 4
+    return overlap >= 3
   })
+}
+
+function deriveSubjectPredicateSignature(templateId: SentenceTemplateId, context: SentenceContext): string {
+  const subject = [context.name, context.motif, context.object, context.place].find(Boolean) ?? templateId
+  const predicate = [context.change, context.emotion, context.feeling, context.state].find(Boolean) ?? templateId
+  return `${subject.replace(/[。、「」！？]/gu, '').trim()}__${predicate.replace(/[。、「」！？]/gu, '').trim()}`
+}
+
+function hasFreshExpression(sentence: string, history: GenerationHistory): boolean {
+  const tokens = tokenizeJapanese(sentence).filter(
+    (token) => token.length > 1 && !['する', 'いる', 'ある', 'こと', 'もの'].includes(token),
+  )
+  return tokens.some((token) => !history.recentKeywords.includes(token))
 }
 
 function getRepetitionPenaltyMultiplier(progress: number): number {
@@ -796,6 +812,10 @@ function commitSentenceTokens(sentence: string, templateId: SentenceTemplateId, 
 
 function commitSemanticSignature(signature: string, history: GenerationHistory): void {
   pushRecent(history.recentSemanticSignatures, signature, SEMANTIC_HISTORY_LIMIT)
+}
+
+function commitSubjectPredicateSignature(signature: string, history: GenerationHistory): void {
+  pushRecent(history.recentSubjectPredicates, signature, SUBJECT_PREDICATE_HISTORY_LIMIT)
 }
 
 function isSentenceTooSimilar(sentence: string, history: GenerationHistory): boolean {
@@ -879,6 +899,7 @@ function buildSentence(
     const sentence = finalizeTemplateSentence(template.id, rawSentence, stage)
     const fingerprint = normalizeSentenceFingerprint(sentence)
     const semanticSignature = deriveSemanticSignature(template.id, context)
+    const subjectPredicateSignature = deriveSubjectPredicateSignature(template.id, context)
 
     if (history.exactSentences.has(sentence)) {
       continue
@@ -904,13 +925,22 @@ function buildSentence(
       continue
     }
 
+    if (history.recentSubjectPredicates.includes(subjectPredicateSignature)) {
+      continue
+    }
+
     if (isSentenceTooSimilar(sentence, history)) {
+      continue
+    }
+
+    if (!hasFreshExpression(sentence, history)) {
       continue
     }
 
     commitSentenceContext(template.id, sentence, context, history)
     commitSentenceTokens(sentence, template.id, history)
     commitSemanticSignature(semanticSignature, history)
+    commitSubjectPredicateSignature(subjectPredicateSignature, history)
     return sentence
   }
 
