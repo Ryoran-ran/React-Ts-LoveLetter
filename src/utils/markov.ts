@@ -151,6 +151,39 @@ function generateMarkovText(chain: ChainMap, starters: string[], recipient: stri
   return injectRecipient(result, recipient, targetLength)
 }
 
+function composeTextWithinLength(
+  chain: ChainMap,
+  starters: string[],
+  recipient: string,
+  targetLength: number,
+): string {
+  const { maxLength, minLength } = getLengthWindow(targetLength)
+  let combined = ''
+  let segmentCount = 0
+
+  while (combined.length < minLength && segmentCount < 6) {
+    const remaining = Math.max(minLength - combined.length, 32)
+    const segmentTarget = Math.min(
+      maxLength - combined.length,
+      Math.max(remaining, Math.floor(targetLength * 0.45)),
+    )
+    const nextSegment = generateMarkovText(chain, starters, recipient, segmentTarget)
+
+    if (!nextSegment) {
+      break
+    }
+
+    combined += nextSegment
+    segmentCount += 1
+
+    if (combined.length >= maxLength) {
+      break
+    }
+  }
+
+  return combined
+}
+
 function finalizeGeneratedText(text: string, targetLength: number): string {
   let normalized = text
     .replace(/\s+/gu, '')
@@ -185,11 +218,17 @@ function buildFallback(recipient: string, style: StyleMode, targetLength: number
   }
 
   const base = templates[style]
-  if (base.length >= targetLength * 0.7) {
-    return base
+  const { maxLength, minLength } = getLengthWindow(targetLength)
+  if (base.length >= minLength) {
+    return base.slice(0, maxLength)
   }
 
-  return `${base}${base}`
+  let expanded = base
+  while (expanded.length < minLength) {
+    expanded += base
+  }
+
+  return expanded.slice(0, maxLength)
 }
 
 export function generateLoveLetter({ recipient, style, targetLength }: GenerateLetterArgs): string {
@@ -199,7 +238,7 @@ export function generateLoveLetter({ recipient, style, targetLength }: GenerateL
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt += 1) {
     const generated = finalizeGeneratedText(
-      generateMarkovText(chain, starters, recipient, targetLength),
+      composeTextWithinLength(chain, starters, recipient, targetLength),
       targetLength,
     )
 
