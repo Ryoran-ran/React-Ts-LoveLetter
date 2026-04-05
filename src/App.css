@@ -76,7 +76,7 @@
 
 .form-panel,
 .preview-panel {
-  padding: 26px;
+  padding: 30px;
 }
 
 .panel-header {
@@ -231,10 +231,11 @@
 
 .letter-sheet {
   position: relative;
-  overflow: hidden;
+  overflow: visible;
   min-height: 440px;
-  margin-top: 24px;
-  padding: 38px 34px 36px;
+  margin-top: 28px;
+  padding: 46px 42px 72px;
+  box-sizing: border-box;
   border-radius: 28px;
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(255, 247, 250, 0.98)),
@@ -253,7 +254,7 @@
 
 .sheet-decoration {
   position: absolute;
-  inset: 14px;
+  inset: 22px 22px 26px;
   border: 1px solid rgba(238, 210, 222, 0.8);
   border-radius: 22px;
   pointer-events: none;
@@ -334,6 +335,12 @@
 
   .letter-sheet {
     min-height: 360px;
+    padding-top: 34px;
+    padding-bottom: 58px;
+  }
+
+  .sheet-decoration {
+    inset: 16px 16px 20px;
   }
 
   .letter-body {
